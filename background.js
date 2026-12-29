@@ -1,189 +1,253 @@
-// sidepanel/background.js
+// background.js (Manifest V3 Service Worker - ES Module)
 
-// --- Constantes y Valores por Defecto ---
-// Define los ajustes de fábrica para un nuevo usuario
-const DEFAULT_SETTINGS = {
-  logo: { 
-    src: "/images/logo-default.png",
-    opacity: 0.25, 
-    size: 0.50, 
-    position: 'bottom-right', 
-    rotation: -15 
-  },
-  frame: {
-    type: 'simple', 
-    colorSimple: '#000000',
-    colorOuter: '#000000',
-    colorInner: '#000000',
-    colorShadow: '#000000',
-    colorVignette: '#000000',
-    sizeSimple: 10,
-    sizeDoubleOuter: 1,
-    sizeDoubleInner: 1,
-    sizeDoubleSep: 10,
-    cornerRadius: 0,
-    shadowBlur: 15,
-    shadowOffset: 5,
-    vignetteIntensity: 0.5
-  },
-  output: { format: 'image/png' }
-};
+import {
+  cloneDefaultSettings,
+  MAX_REMOTE_IMAGE_BYTES,
+  FETCH_TIMEOUT_MS,
+  SESSION_PENDING_IMAGE_KEY,
+  extractImageNameFromUrl,
+  validateImageSourceUrl
+} from './shared/defaults.js';
 
-// --- Variables de estado de comunicación ---
-let pendingImageRequest = null; // Almacena la solicitud de imagen si el panel aún no está listo
-let activeTabId = null; // La pestaña activa donde se abrió el sidePanel
-let isSidePanelReady = false; // ¿Está el panel escuchando?
-let readyTabId = null; // ¿Qué pestaña está escuchando?
+const CONTEXT_MENU_ID = 'format-product-image';
 
-// --- Lógica del Service Worker ---
+function createRequestId() {
+  return `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
 
-// 1. Al instalar la extensión
+// 1. Al instalar o actualizar la extensión
 chrome.runtime.onInstalled.addListener(() => {
-  // Crea el ítem del menú contextual solo para imágenes
-  chrome.contextMenus.create({
-    id: "format-product-image",
-    title: "Formatear Imagen de Producto...",
-    contexts: ["image"]
+  chrome.contextMenus.removeAll(() => {
+    chrome.contextMenus.create(
+      {
+        id: CONTEXT_MENU_ID,
+        title: 'Formatear Imagen de Producto...',
+        contexts: ['image']
+      },
+      () => {
+        if (chrome.runtime.lastError) {
+          console.warn('Aviso al crear menú contextual:', chrome.runtime.lastError.message);
+        }
+      }
+    );
   });
 
-  // Inicializa los ajustes por defecto en el almacenamiento
   chrome.storage.local.get('settings', (data) => {
+    if (chrome.runtime.lastError) {
+      console.error('Error leyendo storage al instalar:', chrome.runtime.lastError.message);
+      return;
+    }
     if (!data.settings) {
-      chrome.storage.local.set({ settings: DEFAULT_SETTINGS });
+      chrome.storage.local.set({ settings: cloneDefaultSettings() });
     }
   });
 });
 
-// 2. Al hacer clic en el ítem del menú
+// 2. Al hacer clic en el ítem del menú contextual
 chrome.contextMenus.onClicked.addListener((info, tab) => {
-  if (info.menuItemId === "format-product-image") {
-    const imageUrl = info.srcUrl;
-    activeTabId = tab.id; // Guardamos la tabId de la pestaña activa
+  if (info.menuItemId !== CONTEXT_MENU_ID) return;
 
-    // Abrir el panel lateral
-    chrome.sidePanel.open({ tabId: tab.id });
-
-    // Preparar la imagen (esto la pondrá en 'pendingImageRequest')
-    prepareImageForPanel(imageUrl);
+  // Abrir el panel lateral de forma síncrona dentro del gesto de usuario
+  if (tab && typeof tab.id === 'number' && tab.id >= 0) {
+    chrome.sidePanel.open({ tabId: tab.id }).catch((err) => {
+      console.error('No se pudo abrir el panel lateral por tabId:', err);
+    });
+  } else if (tab && typeof tab.windowId === 'number') {
+    chrome.sidePanel.open({ windowId: tab.windowId }).catch((err) => {
+      console.error('No se pudo abrir el panel lateral por windowId:', err);
+    });
   }
+
+  prepareImageForPanel(info.srcUrl, tab?.id ?? null);
 });
 
-// 3. Al hacer clic en el ícono de la extensión
+// 3. Al hacer clic en el icono de la extensión
 chrome.action.onClicked.addListener((tab) => {
-  activeTabId = tab.id; // Guardamos la tabId de la pestaña activa
-  chrome.sidePanel.open({ tabId: tab.id });
-});
-
-// 4. Manejar la conexión del SidePanel (PARA SABER CUÁNDO SE CIERRA)
-chrome.runtime.onConnect.addListener((port) => {
-  if (port.name === "sidepanel") {
-    // Escuchar cuando el panel se cierra
-    port.onDisconnect.addListener(() => {
-      isSidePanelReady = false; // El panel se ha cerrado
-      readyTabId = null;
-      activeTabId = null; // Limpiamos la pestaña activa también
+  if (tab && typeof tab.id === 'number' && tab.id >= 0) {
+    chrome.sidePanel.open({ tabId: tab.id }).catch((err) => {
+      console.error('No se pudo abrir el panel lateral:', err);
     });
   }
 });
 
-// 5. Manejar mensajes del SidePanel
+// 4. Mensajería desde el panel lateral (respaldo para imágenes grandes)
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (message.type === "SIDEPANEL_READY") {
-    isSidePanelReady = true; // El panel AHORA está listo
+  if (sender.id !== chrome.runtime.id) return false;
+  if (!message || typeof message !== 'object') return false;
 
-    // Usamos la 'activeTabId' que guardamos en los eventos onClicked
-    if (activeTabId) {
-        readyTabId = activeTabId;
-    } else {
-        console.error("SidePanel está READY, pero no hay activeTabId guardada.");
-        return;
-    }
-    
-    // Si hay una imagen pendiente PARA ESTA PESTAÑA, la enviamos ahora
-    if (pendingImageRequest && activeTabId === readyTabId) {
-      sendPendingRequest();
-    }
+  if (message.type === 'RETRY_FETCH_IMAGE' && message.payload?.srcUrl) {
+    fetchValidatedImage(message.payload.srcUrl)
+      .then((result) => sendResponse(result))
+      .catch(() =>
+        sendResponse({
+          error: true,
+          message: 'No se pudo cargar la imagen. Puede estar protegida o inaccesible.'
+        })
+      );
+    return true;
   }
+
+  return false;
 });
 
 /**
- * Función principal para gestionar la imagen de origen y guardarla como pendiente.
+ * Descarga una URL intentando primero con credenciales (para intranets/portales con sesión)
+ * y haciendo fallback sin credenciales si el servidor rechaza la petición.
  */
-async function prepareImageForPanel(srcUrl) {
-  let imageDataUrl;
-  let imageName = "imagen_producto";
-
+async function fetchWithFallback(url, signal) {
   try {
-    const url = new URL(srcUrl);
-    const pathParts = url.pathname.split('/');
-    const fileName = pathParts[pathParts.length - 1];
-    const nameOnly = fileName.substring(0, fileName.lastIndexOf('.'));
-    if (nameOnly) {
-      imageName = nameOnly.replace(/[^a-z0-9_]/gi, '-').toLowerCase();
-    }
-  } catch (e) { /* Ignorar error de URL si es data: o inválida */ }
-
-  if (srcUrl.startsWith('data:')) {
-    imageDataUrl = srcUrl;
-  } else {
-    try {
-      // Usamos fetch() para obtener la imagen (evita CORS gracias a host_permissions)
-      const response = await fetch(srcUrl);
-      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
-      
-      const blob = await response.blob();
-      imageDataUrl = await blobToDataURL(blob);
-      
-    } catch (error) {
-      console.error("Error fetching image:", error);
-      pendingImageRequest = {
-        error: true,
-        message: "No se pudo cargar la imagen. Puede estar protegida."
-      };
-      sendPendingRequest(); // Intentar enviar el error si el panel ya está listo
-      return;
-    }
+    const res = await fetch(url, { signal, credentials: 'include' });
+    if (res.ok) return res;
+  } catch (err) {
+    if (err?.name === 'AbortError') throw err;
   }
-
-  // Almacenar la imagen y el nombre como una solicitud pendiente
-  pendingImageRequest = {
-    src: imageDataUrl,
-    name: imageName
-  };
-
-  // Intentar enviar la solicitud
-  sendPendingRequest();
+  return fetch(url, { signal, credentials: 'omit' });
 }
 
 /**
- * Helper para enviar la solicitud pendiente SI el panel está listo.
+ * Valida y descarga una imagen remota con timeout, comprobación MIME y límite de tamaño.
  */
-function sendPendingRequest() {
-  // Solo enviar si el panel está listo Y la pestaña activa coincide con la pestaña del panel
-  if (isSidePanelReady && activeTabId === readyTabId && pendingImageRequest) {
-    
-    if (pendingImageRequest.error) {
-      chrome.runtime.sendMessage({
-        type: "LOAD_ERROR",
-        payload: { message: pendingImageRequest.message }
-      });
-    } else {
-      chrome.runtime.sendMessage({
-        type: "LOAD_IMAGE",
-        payload: pendingImageRequest
-      });
-    }
-    pendingImageRequest = null; // Limpiar
+async function fetchValidatedImage(srcUrl) {
+  const validation = validateImageSourceUrl(srcUrl);
+  if (!validation.ok) {
+    return { error: true, message: validation.message };
   }
-  // Si el panel no está listo, la solicitud PERMANECE en pendingImageRequest
+
+  const imageName = extractImageNameFromUrl(srcUrl);
+
+  if (validation.kind === 'data') {
+    return { error: false, src: srcUrl.trim(), name: imageName };
+  }
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+
+  try {
+    const response = await fetchWithFallback(srcUrl.trim(), controller.signal);
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}`);
+    }
+
+    const contentType = (response.headers.get('content-type') || '').toLowerCase();
+    if (
+      contentType &&
+      !contentType.startsWith('image/') &&
+      !contentType.includes('octet-stream')
+    ) {
+      return {
+        error: true,
+        message: 'La URL seleccionada no devolvió una imagen válida.'
+      };
+    }
+
+    const contentLengthHeader = response.headers.get('content-length');
+    if (contentLengthHeader) {
+      const declaredBytes = parseInt(contentLengthHeader, 10);
+      if (Number.isFinite(declaredBytes) && declaredBytes > MAX_REMOTE_IMAGE_BYTES) {
+        return {
+          error: true,
+          message: 'La imagen supera el tamaño máximo permitido (15 MB).'
+        };
+      }
+    }
+
+    const blob = await response.blob();
+    if (!blob || blob.size === 0) {
+      return { error: true, message: 'La imagen descargada está vacía.' };
+    }
+    if (blob.size > MAX_REMOTE_IMAGE_BYTES) {
+      return {
+        error: true,
+        message: 'La imagen supera el tamaño máximo permitido (15 MB).'
+      };
+    }
+    if (blob.type && !blob.type.startsWith('image/') && !blob.type.includes('octet-stream')) {
+      return {
+        error: true,
+        message: 'El contenido descargado no corresponde a un formato de imagen.'
+      };
+    }
+
+    const imageDataUrl = await blobToDataURL(blob);
+    return { error: false, src: imageDataUrl, name: imageName };
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      return {
+        error: true,
+        message: 'Tiempo de espera agotado al descargar la imagen.'
+      };
+    }
+    console.error('Error fetching image:', err);
+    return {
+      error: true,
+      message: 'No se pudo cargar la imagen. Puede estar protegida o requerir sesión.'
+    };
+  } finally {
+    clearTimeout(timeoutId);
+  }
 }
 
-// Helper para convertir un Blob a Data URL
+/**
+ * Notifica al panel (si ya está abierto) que se ha iniciado la carga y luego entrega la imagen.
+ */
+async function prepareImageForPanel(srcUrl, tabId) {
+  const requestId = createRequestId();
+
+  // Avisar inmediatamente al panel si ya está abierto para mostrar indicador de carga
+  chrome.runtime
+    .sendMessage({
+      type: 'LOADING_IMAGE',
+      payload: { requestId, tabId }
+    })
+    .catch(() => {});
+
+  const result = await fetchValidatedImage(srcUrl);
+
+  const payload = result.error
+    ? { requestId, tabId, error: true, message: result.message, timestamp: Date.now() }
+    : { requestId, tabId, error: false, src: result.src, name: result.name, timestamp: Date.now() };
+
+  // 1. Intentar entrega directa al panel ya abierto
+  try {
+    const ack = await chrome.runtime.sendMessage({
+      type: payload.error ? 'LOAD_ERROR' : 'LOAD_IMAGE',
+      payload
+    });
+    if (ack && ack.received) {
+      chrome.storage.session.remove(SESSION_PENDING_IMAGE_KEY).catch(() => {});
+      return;
+    }
+  } catch {
+    // El panel todavía se está abriendo; guardamos en storage.session
+  }
+
+  // 2. Respaldo persistente en chrome.storage.session
+  try {
+    await chrome.storage.session.set({ [SESSION_PENDING_IMAGE_KEY]: payload });
+  } catch (storageErr) {
+    console.warn('Imagen demasiado grande para storage.session, usando referencia ligera:', storageErr);
+    if (!payload.error) {
+      await chrome.storage.session
+        .set({
+          [SESSION_PENDING_IMAGE_KEY]: {
+            requestId,
+            tabId,
+            error: false,
+            retrySrcUrl: srcUrl,
+            name: payload.name,
+            timestamp: Date.now()
+          }
+        })
+        .catch((e) => console.error('Error guardando referencia en storage.session:', e));
+    }
+  }
+}
+
 function blobToDataURL(blob) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(reader.result);
-    reader.onerror = reject;
+    reader.onerror = () => reject(new Error('No se pudo leer el contenido de la imagen.'));
     reader.readAsDataURL(blob);
   });
 }
